@@ -91,14 +91,38 @@ impl PointDVector {
     /// Partitions points in `[begin, end)` by `point[axis] < value`.
     /// Returns split index such that `[begin, split)` are `< value`.
     pub fn partition(&mut self, begin: usize, end: usize, axis: usize, value: u32) -> usize {
+        // Slice the view to exactly end*dim so the compiler can prove
+        // left*dim+axis < len and elide per-compare bounds checks (safe, same
+        // permutation → byte-identical). axis<dim bound also handed to LLVM.
+        let dim = self.dimension;
+        assert!(axis < dim);
+        let data = &mut self.data[..end * dim];
         let mut left = begin;
         let mut right = end;
-        while left < right {
-            if self.point(left)[axis] < value {
-                left += 1;
-            } else {
-                right -= 1;
-                self.swap_points(left, right);
+        if dim == 3 {
+            // dim==3 fast path: unrolled 3-element swap (no inner range loop).
+            while left < right {
+                if data[left * 3 + axis] < value {
+                    left += 1;
+                } else {
+                    right -= 1;
+                    let (la, ra) = (left * 3, right * 3);
+                    data.swap(la, ra);
+                    data.swap(la + 1, ra + 1);
+                    data.swap(la + 2, ra + 2);
+                }
+            }
+        } else {
+            while left < right {
+                if data[left * dim + axis] < value {
+                    left += 1;
+                } else {
+                    right -= 1;
+                    let (la, ra) = (left * dim, right * dim);
+                    for i in 0..dim {
+                        data.swap(la + i, ra + i);
+                    }
+                }
             }
         }
         left
@@ -235,19 +259,47 @@ impl DynamicIntegerPointsKdTreeEncoder {
                 }
             }
         } else {
-            for i in 0..self.dimension as usize {
+            // Single fused pass over the points accumulating all `dim` counts at once,
+            // instead of one full pass per axis (≈dim× less memory traffic). Safe.
+            let dim = self.dimension as usize;
+            debug_assert!(dim <= 16);
+            let mut split = [u32::MAX; 16];
+            let mut cnt = [0u32; 16];
+            for i in 0..dim {
                 self.deviations[i] = 0;
                 self.num_remaining_bits[i] = self.bit_length - levels[i];
                 if self.num_remaining_bits[i] > 0 {
-                    let split = old_base[i] + (1u32 << (self.num_remaining_bits[i] - 1));
-                    let mut cnt = 0u32;
-                    for p in begin..end {
-                        if points.point(p)[i] < split {
-                            cnt += 1;
+                    split[i] = old_base[i] + (1u32 << (self.num_remaining_bits[i] - 1));
+                }
+            }
+            let data = points.as_slice();
+            if dim == 3 {
+                // dim==3 fast path: chunks_exact(3) yields fixed-len rows (no per-
+                // element bounds checks) and branchless counts → autovectorizes.
+                let (s0, s1, s2) = (split[0], split[1], split[2]);
+                let (mut c0, mut c1, mut c2) = (0u32, 0u32, 0u32);
+                for row in data[begin * 3..end * 3].chunks_exact(3) {
+                    c0 += (row[0] < s0) as u32;
+                    c1 += (row[1] < s1) as u32;
+                    c2 += (row[2] < s2) as u32;
+                }
+                cnt[0] = c0;
+                cnt[1] = c1;
+                cnt[2] = c2;
+            } else {
+                for p in begin..end {
+                    let row = &data[p * dim..p * dim + dim];
+                    for i in 0..dim {
+                        if row[i] < split[i] {
+                            cnt[i] += 1;
                         }
                     }
-                    let other = size - cnt;
-                    self.deviations[i] = if other > cnt { other } else { cnt };
+                }
+            }
+            for i in 0..dim {
+                if self.num_remaining_bits[i] > 0 {
+                    let other = size - cnt[i];
+                    self.deviations[i] = if other > cnt[i] { other } else { cnt[i] };
                 }
             }
 
